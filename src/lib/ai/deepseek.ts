@@ -1,51 +1,98 @@
 import { AIError, type AIEvent, type AIProvider, type AIRequest } from './provider'
 
-// L'API DeepSeek reprend le format OpenAI (chat/completions en streaming).
-export function deepseek(): AIProvider {
-  const key = process.env.DEEPSEEK_API_KEY
-  const base = process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com'
-  const model = process.env.DEEPSEEK_MODEL ?? 'deepseek-flash'
+const API_URL = 'https://openrouter.ai/api/v1/chat/completions'
+
+/**
+ * OpenRouter utilise le format OpenAI Chat Completions.
+ * Le modèle openrouter/free choisit automatiquement un modèle gratuit compatible.
+ */
+export function openrouter(): AIProvider {
+  const key = process.env.OPENROUTER_API_KEY
+  const model = process.env.OPENROUTER_MODEL ?? 'openrouter/free'
 
   return {
-    name: 'deepseek',
+    name: 'openrouter',
     model,
     async *stream(req: AIRequest): AsyncGenerator<AIEvent> {
-      if (!key) throw new AIError('DEEPSEEK_API_KEY manquante', 500)
-      const res = await fetch(`${base}/chat/completions`, {
+      if (!key) throw new AIError('OPENROUTER_API_KEY manquante dans les variables serveur', 500)
+
+      const res = await fetch(API_URL, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${key}`,
+          'HTTP-Referer': process.env.NEXT_PUBLIC_SITE_URL ?? 'https://luceforstudent.vercel.app',
+          'X-Title': 'Luce',
+        },
+        // N'envoyer que les paramètres OpenAI standard. Certains modèles gratuits
+        // rejettent les paramètres de raisonnement spécifiques à un fournisseur.
         body: JSON.stringify({
-          model, stream: true, stream_options: { include_usage: true }, max_tokens: req.maxTokens, temperature: 0.3, ...(base.includes('openrouter.ai') ? { reasoning: { effort: 'none' } } : { thinking: { type: 'disabled' } }),
-          messages: [{ role: 'system', content: req.system }, { role: 'user', content: req.user }],
+          model,
+          stream: true,
+          stream_options: { include_usage: true },
+          max_tokens: req.maxTokens,
+          temperature: 0.3,
+          messages: [
+            { role: 'system', content: req.system },
+            { role: 'user', content: req.user },
+          ],
         }),
         signal: req.signal,
       })
-      if (!res.ok || !res.body) throw new AIError(`DeepSeek a répondu ${res.status}`, res.status)
+
+      if (!res.ok || !res.body) {
+        const detail = await res.text().catch(() => '')
+        // Le corps est journalisé côté serveur pour diagnostiquer les 400/401/402/429.
+        console.error('OpenRouter HTTP error', res.status, detail.slice(0, 2000))
+        throw new AIError(`OpenRouter a répondu ${res.status}: ${detail.slice(0, 500) || res.statusText}`, res.status)
+      }
 
       const reader = res.body.getReader()
       const decoder = new TextDecoder()
       let buffer = ''
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() ?? ''
-        for (const line of lines) {
-          if (!line.startsWith('data:')) continue
-          const data = line.slice(5).trim()
-          if (!data || data === '[DONE]') continue
-          let json: any
-          try { json = JSON.parse(data) } catch { continue }
-          if (json.error) throw new AIError(`Erreur du fournisseur : ${json.error.message ?? json.error.code}`)
-          const delta = json.choices?.[0]?.delta?.content
-          if (delta) yield { type: 'text', text: delta }
-          if (json.usage) {
-            const hit = json.usage.prompt_cache_hit_tokens ?? 0
-            const miss = json.usage.prompt_cache_miss_tokens ?? Math.max(0, (json.usage.prompt_tokens ?? 0) - hit)
-            yield { type: 'usage', usage: { inputTokens: hit + miss, cachedInputTokens: hit, outputTokens: json.usage.completion_tokens ?? 0 } }
+
+      const parseLine = (line: string): AIEvent[] => {
+        if (!line.startsWith('data:')) return []
+        const data = line.slice(5).trim()
+        if (!data || data === '[DONE]') return []
+        let json: any
+        try { json = JSON.parse(data) } catch { return [] }
+        if (json.error) {
+          throw new AIError(`OpenRouter stream error: ${json.error.message ?? json.error.code ?? 'unknown error'}`)
+        }
+        const events: AIEvent[] = []
+        const delta = json.choices?.[0]?.delta?.content
+        if (typeof delta === 'string' && delta.length) events.push({ type: 'text', text: delta })
+        if (json.usage) {
+          events.push({
+            type: 'usage',
+            usage: {
+              inputTokens: json.usage.prompt_tokens ?? 0,
+              cachedInputTokens: json.usage.prompt_tokens_details?.cached_tokens ?? 0,
+              outputTokens: json.usage.completion_tokens ?? 0,
+            },
+          })
+        }
+        return events
+      }
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read()
+          if (done) break
+          buffer += decoder.decode(value, { stream: true })
+          const lines = buffer.split('\n')
+          buffer = lines.pop() ?? ''
+          for (const line of lines) {
+            for (const event of parseLine(line.trim())) yield event
           }
         }
+        buffer += decoder.decode()
+        if (buffer.trim()) {
+          for (const event of parseLine(buffer.trim())) yield event
+        }
+      } finally {
+        reader.releaseLock()
       }
     },
   }
